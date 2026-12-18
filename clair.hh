@@ -4,10 +4,11 @@
 
 #pragma once
 
-#include <stdexcept>
+#include <algorithm>
 #include <type_traits>
 #include <vector>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <functional>
 #include <iostream>
@@ -21,10 +22,6 @@
 #define __PHI 0x9e3779b97f4a7c15ULL
 
 #define __TAB "    "
-
-inline bool __check_prefix(const std::string& s, const std::string& p) {
-    return s.length() >= p.length() && s.substr(0, p.length()) == p;
-}
 
 namespace clair {
 
@@ -62,7 +59,7 @@ enum class ArgumentTypes {
 class parser {
 public:
     parser(const std::string& name) : _name(name) {
-        OptionDef n = {"help", __DEFAULT_SHORT_OPT, "Show help and exit."};
+        OptionDef n = {"help", __DEFAULT_SHORT_OPT, "Show help and exit.", 0, ArgumentTypes::String};
 
         // logger::log("Hello, {}", "World!");
     
@@ -120,32 +117,57 @@ public:
     ) {
         option(name, cb, ArgumentTypes::String, expect, description, name_short);
     }
-    
-    void parse(int argc, char** argv) {
-        if (options.size() == 0) return;
-        std::vector<std::string> raw_args(argv, argv + argc);
 
-        if (_exec == "") _exec = argv[0];
-    
-        for (int i = 1; i < raw_args.size(); i++) {
-            auto& s = raw_args[i];
-            // We'll check if the next arg is an option.
-            auto& ns = raw_args[i + 1];
-        
-            if (__check_prefix(s, "--") && !__check_prefix(ns, "--")) {
-                if (!exec_long(raw_args, i, s)) {
-                    auto err = std::format("Unknown option '{}'!\n", s);
-                    if (_fatal) throw std::runtime_error(err);
-                    else std::cout << err;
+    // Thank you Mr Zozin for this idea:
+    // -/name (or --/name) validates and consumes the option without running it.
+    // A short alias can be commented out the same way, e.g. -/m.
+    void parse(int argc, char** argv) {
+        if (argc <= 0 || options.empty()) return;
+        if (_exec.empty()) _exec = argv[0];
+
+        const auto find_short = [this](char alias) {
+            return std::find_if(options.begin(), options.end(), [alias](const auto& entry) {
+                return alias != __DEFAULT_SHORT_OPT && entry.first.short_name == alias;
+            });
+        };
+
+        for (int i = 1; i < argc;) {
+            const std::string_view arg = argv[i++];
+            if (!arg.starts_with('-')) continue;
+
+            const bool long_form = arg.starts_with("--");
+            auto name = arg.substr(long_form ? 2 : 1);
+            const bool commented = name.starts_with('/');
+            if (commented) name.remove_prefix(1);
+
+            auto option = options.end();
+            if (long_form || commented) {
+                option = std::find_if(options.begin(), options.end(), [name](const auto& entry) {
+                    return entry.first.long_name == name;
+                });
+            }
+            if (option == options.end() && !long_form && name.size() == 1) {
+                option = find_short(name.front());
+            }
+            if (option == options.end()) {
+                auto err = std::format("Unknown option '{}'!\n", arg);
+                if (_fatal) throw std::runtime_error(err);
+                std::cout << err;
+                continue;
+            }
+
+            const int first = i;
+            while (i < argc && i - first < option->first.expected_args) {
+                const std::string_view value = argv[i];
+                if (value.size() > 1 && value.front() == '-') {
+                    if (value.size() == 2 && find_short(value[1]) != options.end()) break;
+                    if (value[1] != '.' && (value[1] < '0' || value[1] > '9')) break;
                 }
-            } else if (__check_prefix(s, "-") && !__check_prefix(ns, "-")) {
-                if (!exec_short(raw_args, i, s)) {
-                    auto err = std::format("Unknown option '{}'!\n", s);
-                    if (_fatal) throw std::runtime_error(err);
-                    else std::cout << err;
-                }
-            } else {
-                // TODO: Error handle this.
+                ++i;
+            }
+
+            if (!commented) {
+                option->second(std::vector<std::string>(argv + first, argv + i));
             }
         }
     }
@@ -183,40 +205,6 @@ private:
 
     std::unordered_map<OptionDef, Callback, OptionDefHash> options;
 
-    bool exec_long(std::vector<std::string> args, int i, const std::string& s) {
-        for (auto& f : options) {
-            std::vector<std::string> ns;
-            int n = f.first.expected_args;
-            if (i + 1 < args.size()) {
-                const auto start = i + 1;
-                const auto end = std::min((int)args.size(), start + n);
-                ns.insert(ns.end(), args.begin() + start, args.begin() + end);
-            }
-            if (f.first.long_name == s.substr(2, s.length())) {
-                f.second(ns);
-                return true;
-            }
-        }
-        return false;
-        
-    }
-    bool exec_short(std::vector<std::string> args, int i, const std::string& s) {
-        for (auto& o : options) {
-            std::vector<std::string> ns;
-            int n = o.first.expected_args;
-            if (i + 1 < args.size()) {
-                const auto start = i + 1;
-                const auto end = std::min((int)args.size(), start + n);
-                ns.insert(ns.end(), args.begin() + start, args.begin() + end);
-            }
-            if (o.first.short_name == s[1]) {
-                o.second(ns);
-                return true;
-            }
-        }
-        return false;
-        
-    }
     void help(std::vector<std::string>) {
         std::string out = std::format("{} v{} {}\n\n", 
             _name, _version, 
